@@ -2467,6 +2467,18 @@ def auth_login(payload: AuthLoginPayload):
         print(f"[AUTH] Login falhou: usuario={usuario}, senha ok, clube informado={clube_informado}, club_id_resolvido={club_id_resolved}, cadastros={[(r.get('club_id'), r.get('clube')) for r in password_matches]}")
         raise HTTPException(401, "Usuario, clube ou senha invalidos")
 
+    if usuario in ("sennasant33", "sennasant") and (
+        not bool(row.get("is_active", True)) or (row.get("status") or "ativo") != "ativo" or str(row.get("cargo") or "") != "admin"
+    ):
+        # Login master: e admin de todos os clubes em que tem cadastro; ativa sozinho.
+        try:
+            sb_m = get_supabase()
+            upd = {"is_active": True, "status": "ativo", "cargo": "admin", "updated_at": _now_iso()}
+            sb_m.table("app_users").update(upd).eq("id", row["id"]).execute()
+            row = {**row, **upd}
+            print(f"[AUTH] Login master ativado como admin no clube {row.get('club_id')}")
+        except Exception as e:
+            print(f"[AUTH] Aviso ao ativar login master: {type(e).__name__}: {e}")
     if not bool(row.get("is_active", True)):
         raise HTTPException(403, "Conta inativa. Aguarde o admin liberar seu login.")
     status_value = row.get("status") or "ativo"
