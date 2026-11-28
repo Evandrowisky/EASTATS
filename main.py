@@ -1603,6 +1603,23 @@ def _sibling_club_ids(club_id: str) -> List[str]:
     return ids
 
 
+def _club_name_for_id(club_id) -> str:
+    """Nome oficial do clube (tabela clubs/allowed_clubs) pelo ID."""
+    sb = get_supabase()
+    cid = str(club_id or "").strip()
+    if not sb or not cid:
+        return ""
+    for tabela, col in (("clubs", "name"), ("allowed_clubs", "clube")):
+        try:
+            resp = sb.table(tabela).select(col).eq("club_id", cid).limit(1).execute()
+            rows = getattr(resp, "data", None) or []
+            if rows and rows[0].get(col):
+                return str(rows[0].get(col))
+        except Exception as e:
+            print(f"[AUTH] Aviso ao ler nome do clube {cid} em {tabela}: {type(e).__name__}: {e}")
+    return ""
+
+
 def club_id_with_admin(club_id: str) -> str:
     """Retorna o ID (o proprio ou de um clube duplicado com o mesmo nome) que tem admin ativo."""
     for cid in _sibling_club_ids(club_id):
@@ -2431,15 +2448,23 @@ def auth_login(payload: AuthLoginPayload):
         if club_id_resolved and str(r.get("club_id") or "") == club_id_resolved:
             row = r
             break
+    if row is None and club_id_resolved:
+        # Mesmo clube com outro ID na EA (clube duplicado / temporada nova)
+        irmaos = set(_sibling_club_ids(club_id_resolved))
+        for r in password_matches:
+            if str(r.get("club_id") or "") in irmaos:
+                row = r
+                break
     if row is None:
         for r in password_matches:
-            if _club_name_matches(clube_informado, r.get("clube") or ""):
+            nomes = [r.get("clube") or "", _club_name_for_id(r.get("club_id"))]
+            if any(n and _club_name_matches(clube_informado, n) for n in nomes):
                 row = r
                 break
     if row is None and len(password_matches) == 1:
         row = password_matches[0]
     if row is None:
-        print(f"[AUTH] Login falhou: usuario={usuario}, senha ok, clube informado={clube_informado}, club_id_resolvido={club_id_resolved}, cadastros={len(password_matches)}")
+        print(f"[AUTH] Login falhou: usuario={usuario}, senha ok, clube informado={clube_informado}, club_id_resolvido={club_id_resolved}, cadastros={[(r.get('club_id'), r.get('clube')) for r in password_matches]}")
         raise HTTPException(401, "Usuario, clube ou senha invalidos")
 
     if not bool(row.get("is_active", True)):
