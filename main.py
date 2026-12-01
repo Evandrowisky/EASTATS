@@ -2057,6 +2057,7 @@ def parse_matches(matches_raw, our_club_id):
                         "assists": int(float(opdata.get("assists", 0) or 0)),
                         "mom": int(float(opdata.get("mom", 0) or 0)),
                         "red": int(float(opdata.get("redcards", 0) or 0)),
+                        "saves": int(float(opdata.get("saves", 0) or 0)),
                     })
             opponent_players.sort(key=lambda x: x["rating"], reverse=True)
 
@@ -12306,11 +12307,13 @@ function compactPositionSigla(pos) {
 function compactMatchSummaryHtml(m, opts = {}) {
   const club = (DATA && DATA.club && DATA.club.name) || 'Nosso clube';
   const opponent = m.opponent || 'Adversario';
-  const players = (m.players_ratings || [])
+  const sortPlayers = list => (list || [])
     .slice()
     .sort((a,b) => Number(b.rating || 0) - Number(a.rating || 0))
     .slice(0, 11);
-  const rows = players.map((p, i) => `
+  const players = sortPlayers(m.players_ratings);
+  const oppPlayers = sortPlayers(m.opponent_players);
+  const buildRows = list => list.map((p, i) => `
     <tr>
       <td>${i + 1}</td>
       <td><strong>${escapeAttr(p.name || '-')}</strong>${p.mom ? '<div class="tag liga" style="margin-top:4px;">MOM</div>' : ''}</td>
@@ -12321,6 +12324,22 @@ function compactMatchSummaryHtml(m, opts = {}) {
       <td><strong class="compact-count">${escapeAttr(p.saves || p.defesas || p.defenses || 0)}</strong></td>
     </tr>
   `).join('');
+  const rows = buildRows(players);
+  const oppRows = buildRows(oppPlayers);
+  const avgRating = list => list.length ? (list.reduce((a, p) => a + Number(p.rating || 0), 0) / list.length).toFixed(2) : '-';
+  const teamTable = (title, bodyRows, list, emptyMsg) => `
+    <div style="min-width:0;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;">
+        <div style="font-weight:900;color:var(--green);font-size:13px;text-transform:uppercase;overflow-wrap:anywhere;">${escapeAttr(title)}</div>
+        <div style="color:var(--text-2);font-size:11px;white-space:nowrap;">M&eacute;dia EA <strong style="color:var(--text);">${escapeAttr(avgRating(list))}</strong></div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="history-table compact-match-table" style="font-size:12px;">
+          <thead><tr><th>#</th><th>Jogador</th><th>Pos</th><th>EA</th><th>G</th><th>A</th><th>DEF</th></tr></thead>
+          <tbody>${bodyRows || `<tr><td colspan="7">${emptyMsg}</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>`;
   const time = matchDisplayTime(m);
   const score = m.score || `${m.goals_for || 0}-${m.goals_against || 0}`;
   const matchId = m.match_id || m.matchId || '-';
@@ -12333,7 +12352,7 @@ function compactMatchSummaryHtml(m, opts = {}) {
   ` : '';
   const trophyLine = opts.trophy ? `<div style="color:var(--yellow);font-weight:800;margin-bottom:8px;">${escapeAttr(opts.trophy.tournament_name || '')}${opts.trophy.season ? ' &middot; ' + escapeAttr(opts.trophy.season) : ''}</div>` : '';
   return `
-    <div class="trophy-print-card" style="width:min(820px,100%);margin:0 auto;background:#050805;border:1px solid var(--green-dim);border-radius:16px;padding:18px;color:var(--text);box-shadow:0 0 30px rgba(0,255,115,.14);">
+    <div class="trophy-print-card" style="width:min(980px,100%);margin:0 auto;background:#050805;border:1px solid var(--green-dim);border-radius:16px;padding:18px;color:var(--text);box-shadow:0 0 30px rgba(0,255,115,.14);">
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
         <div style="min-width:0;">
           <div class="section-title" style="margin:0 0 8px;">SUMULA COMPACTA DA PARTIDA</div>
@@ -12355,11 +12374,9 @@ function compactMatchSummaryHtml(m, opts = {}) {
         <div class="detail-stat"><div class="l">Resultado</div><div class="v" style="font-size:16px;color:var(--text);">${matchResultText(m)}</div></div>
         <div class="detail-stat"><div class="l">ID da partida</div><div class="v" style="font-size:13px;color:var(--text);word-break:break-all;">${escapeAttr(matchId)}</div></div>
       </div>
-      <div style="overflow-x:auto;">
-        <table class="history-table compact-match-table" style="font-size:12px;">
-          <thead><tr><th>#</th><th>Jogador</th><th>Pos</th><th>EA</th><th>G</th><th>A</th><th>DEF</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="7">Sem dados dos jogadores.</td></tr>'}</tbody>
-        </table>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;">
+        ${teamTable(club, rows, players, 'Sem dados dos jogadores.')}
+        ${teamTable(opponent, oppRows, oppPlayers, 'Escala&ccedil;&atilde;o do rival indispon&iacute;vel para esta partida (s&oacute; aparece em jogos sincronizados depois da atualiza&ccedil;&atilde;o).')}
       </div>
       <div style="display:flex;justify-content:space-between;gap:10px;margin-top:12px;color:var(--text-2);font-size:12px;">
         <div>MOM: <strong style="color:var(--green);">${escapeAttr(m.mom || '-')}</strong> - EA ${escapeAttr(m.mom_rating || '-')}</div>
