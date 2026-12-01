@@ -479,6 +479,15 @@ def normalize_match_text_fields(match: dict) -> dict:
             players.append(pr)
     if players:
         out["players_ratings"] = players
+    opp_players = []
+    for op in out.get("opponent_players") or []:
+        if isinstance(op, dict):
+            item = dict(op)
+            if isinstance(item.get("name"), str):
+                item["name"] = _fix_mojibake(item.get("name"))
+            opp_players.append(item)
+    if opp_players:
+        out["opponent_players"] = opp_players
     return out
 
 
@@ -2033,6 +2042,24 @@ def parse_matches(matches_raw, our_club_id):
                     mom_rating = rating
                     mom = player_name
             
+            # Usuarios (gamertags) do time adversario nesta partida
+            opponent_players = []
+            opp_players_raw = (m.get("players", {}) or {}).get(str(opp_id), {}) if opp_id else {}
+            if isinstance(opp_players_raw, dict):
+                for _opid, opdata in opp_players_raw.items():
+                    if not isinstance(opdata, dict):
+                        continue
+                    opponent_players.append({
+                        "name": _fix_mojibake(str(opdata.get("playername") or "Unknown")),
+                        "pos": opdata.get("pos", "?"),
+                        "rating": round(float(opdata.get("rating", 0) or 0), 2),
+                        "goals": int(float(opdata.get("goals", 0) or 0)),
+                        "assists": int(float(opdata.get("assists", 0) or 0)),
+                        "mom": int(float(opdata.get("mom", 0) or 0)),
+                        "red": int(float(opdata.get("redcards", 0) or 0)),
+                    })
+            opponent_players.sort(key=lambda x: x["rating"], reverse=True)
+
             timestamp = int(m.get("timestamp", 0))
             date_str = format_match_date_br(timestamp)
             opponent_name = _fix_mojibake(opp.get("details", {}).get("name", "Adversário"))
@@ -2059,7 +2086,9 @@ def parse_matches(matches_raw, our_club_id):
                 "timestamp": timestamp,
                 "mom": mom,
                 "mom_rating": round(mom_rating, 1),
-                "players_ratings": sorted(players_with_ratings, key=lambda x: x["sofi_rating"], reverse=True)
+                "players_ratings": sorted(players_with_ratings, key=lambda x: x["sofi_rating"], reverse=True),
+                "opponent_club_id": str(opp_id) if opp_id else None,
+                "opponent_players": opponent_players,
             })
         except Exception as e:
             print(f"[parse_matches] Erro: {e}")
@@ -5351,9 +5380,49 @@ def build_opponent_scout(club_name: str, platform: str = "auto"):
         real_name = search.get("name") or name
         overall = ea_client.overall_stats(club_id, plat)
         members = ea_client.members(club_id, plat)
-        players = parse_players(members)[:5]
+        all_players = parse_players(members)
+        players = all_players[:5]
+        roster = [
+            {
+                "name": p.get("name"),
+                "position": p.get("position"),
+                "games": p.get("games"),
+                "rating": p.get("rating"),
+                "goals": p.get("goals"),
+                "assists": p.get("assists"),
+            }
+            for p in sorted(all_players, key=lambda x: _int_num(x.get("games"), 0), reverse=True)
+        ]
         raw_matches, debug = _light_fetch_opponent_matches(club_id, plat)
         matches = parse_matches(raw_matches, club_id)
+        # Quem realmente entrou em campo nas partidas recentes do adversario
+        recent = {}
+        for mt in matches:
+            for pr in mt.get("players_ratings") or []:
+                nm = str(pr.get("name") or "").strip()
+                if not nm:
+                    continue
+                key = nm.lower()
+                row = recent.setdefault(key, {"name": nm, "apps": 0, "goals": 0, "assists": 0, "rating_sum": 0.0, "positions": {}, "last_ts": 0})
+                row["apps"] += 1
+                row["goals"] += _int_num(pr.get("goals"), 0)
+                row["assists"] += _int_num(pr.get("assists"), 0)
+                row["rating_sum"] += _num(pr.get("rating"), 0)
+                pos = str(pr.get("pos") or "?")
+                row["positions"][pos] = row["positions"].get(pos, 0) + 1
+                row["last_ts"] = max(row["last_ts"], _int_num(mt.get("timestamp"), 0))
+        recent_players = []
+        for row in recent.values():
+            recent_players.append({
+                "name": row["name"],
+                "apps": row["apps"],
+                "goals": row["goals"],
+                "assists": row["assists"],
+                "rating": round(row["rating_sum"] / max(row["apps"], 1), 2),
+                "position": max(row["positions"].items(), key=lambda kv: kv[1])[0] if row["positions"] else "?",
+                "last_date": format_match_date_br(row["last_ts"]) if row["last_ts"] else None,
+            })
+        recent_players.sort(key=lambda x: (x["apps"], x["rating"]), reverse=True)
         stats = calc_club_stats(overall, {}, matches)
         if not stats.get("matches_played") and matches:
             stats = calc_club_stats([], {}, matches)
@@ -5383,6 +5452,9 @@ def build_opponent_scout(club_name: str, platform: str = "auto"):
                 "clean_sheets": _int_num(stats.get("clean_sheets"), 0),
             },
             "top_players": players,
+            "roster": roster,
+            "recent_players": recent_players,
+            "recent_matches_count": len(matches),
             "strengths": strengths,
             "weaknesses": weaknesses,
             "strategy": strategy,
@@ -9618,6 +9690,7 @@ function showOpponentHistory(opponent) {
         <td data-label="Placar"><strong>${escapeAttr(score)}</strong></td>
         <td data-label="Resultado"><span class="vs-tag ${String(m.result || '').toLowerCase()}">${escapeAttr(resultLabel)}</span></td>
         <td data-label="MOM">${escapeAttr(m.mom || '-')}${m.mom_rating ? ' &middot; ' + escapeAttr(m.mom_rating) : ''}</td>
+        <td data-label="Usu&aacute;rios deles" style="min-width:180px;font-size:12px;line-height:1.5;">${opponentPlayersInline(m)}</td>
         <td data-label="ID">${escapeAttr(m.match_id || '-')}</td>
       </tr>
     `;
@@ -9633,7 +9706,7 @@ function showOpponentHistory(opponent) {
     <div class="result-sequence" style="max-width:none;margin-bottom:14px;" title="${escapeAttr(summary.sequence || '')}">${resultSequenceHtml(summary.sequence || '')}</div>
     <div class="opponent-table-wrap">
       <table class="opponent-table opponent-games-table">
-        <thead><tr><th>#</th><th>Data</th><th>Hora</th><th>Tipo</th><th>Placar</th><th>Resultado</th><th>MOM</th><th>ID</th></tr></thead>
+        <thead><tr><th>#</th><th>Data</th><th>Hora</th><th>Tipo</th><th>Placar</th><th>Resultado</th><th>MOM</th><th>Usu&aacute;rios deles</th><th>ID</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
@@ -12090,9 +12163,48 @@ function renderOpponentScouts() {
       <div class="opponent-card">
         <div class="opponent-head"><div><div class="opponent-name">${escapeAttr(o.name)}</div><div class="opponent-style"><span class="scout-pill">${escapeAttr(o.style)}</span> &middot; ID ${escapeAttr(o.club_id)} &middot; ${escapeAttr(o.platform)}</div></div><div class="opponent-grade"><div class="rank">${escapeAttr(o.rank)}</div><div class="score">${escapeAttr(o.grade)}/100</div></div></div>
         <div class="opponent-table-wrap"><table class="opponent-table"><thead><tr><th>Jogos</th><th>V/E/D</th><th>Win</th><th>Gols</th><th>G/J</th><th>Sofre/J</th><th>Saldo</th><th>Top 5 jogadores</th></tr></thead><tbody><tr><td data-label="Jogos">${escapeAttr(s.matches || 0)}</td><td data-label="V/E/D">${escapeAttr(s.wins || 0)} / ${escapeAttr(s.draws || 0)} / ${escapeAttr(s.losses || 0)}</td><td data-label="Win">${escapeAttr(s.win_rate || 0)}%</td><td data-label="Gols">${escapeAttr(s.goals_for || 0)}-${escapeAttr(s.goals_against || 0)}</td><td data-label="G/J">${escapeAttr(s.goals_per_match || 0)}</td><td data-label="Sofre/J">${escapeAttr(s.goals_against_per_match || 0)}</td><td data-label="Saldo">${escapeAttr(s.goal_diff || 0)}</td><td data-label="Top 5 jogadores">${top}</td></tr></tbody></table></div>
+        ${renderOpponentUsers(o)}
         <div class="scout-cols"><div class="scout-box"><h4>Pontos fortes</h4><ul>${strengths}</ul></div><div class="scout-box"><h4>Pontos fracos</h4><ul>${weaknesses}</ul></div><div class="scout-box"><h4>Estratégia sugerida</h4><p>${escapeAttr(o.strategy || '')}</p></div></div>
       </div>`;
   }).join('');
+}
+
+function renderOpponentUsers(o) {
+  const recent = o.recent_players || [];
+  const roster = o.roster || [];
+  if (!recent.length && !roster.length) return '';
+  const recentRows = recent.map((p, i) => `
+    <tr>
+      <td data-label="#">${i + 1}</td>
+      <td data-label="Usu&aacute;rio"><strong>${escapeAttr(p.name)}</strong></td>
+      <td data-label="Posi&ccedil;&atilde;o">${escapeAttr(p.position || '-')}</td>
+      <td data-label="Jogos">${escapeAttr(p.apps || 0)}</td>
+      <td data-label="Nota">${escapeAttr(p.rating || 0)}</td>
+      <td data-label="G/A">${escapeAttr(p.goals || 0)}G / ${escapeAttr(p.assists || 0)}A</td>
+      <td data-label="&Uacute;ltimo jogo">${escapeAttr(p.last_date || '-')}</td>
+    </tr>`).join('');
+  const recentNames = new Set(recent.map(p => String(p.name || '').toLowerCase()));
+  const others = roster.filter(p => !recentNames.has(String(p.name || '').toLowerCase()));
+  const rosterHtml = others.length
+    ? `<div style="color:var(--text-2);font-size:12px;line-height:1.7;margin-top:8px;"><strong style="color:var(--text);">Outros membros do clube:</strong> ${others.map(p => `${escapeAttr(p.name)} <span style="opacity:.6">(${escapeAttr(p.position || '-')}, ${escapeAttr(p.games || 0)}J)</span>`).join(' &middot; ')}</div>`
+    : '';
+  return `
+    <details class="scout-box" style="margin:12px 0;" open>
+      <summary style="cursor:pointer;color:var(--green);font-size:11px;text-transform:uppercase;letter-spacing:2px;font-weight:800;">Usu&aacute;rios do advers&aacute;rio &middot; ${escapeAttr(recent.length || roster.length)} jogadores</summary>
+      ${recent.length ? `
+        <div style="color:var(--text-2);font-size:11px;margin:8px 0;">Quem entrou em campo nos &uacute;ltimos ${escapeAttr(o.recent_matches_count || 0)} jogos deles (liga, copa e amistoso)</div>
+        <div class="opponent-table-wrap"><table class="opponent-table">
+          <thead><tr><th>#</th><th>Usu&aacute;rio</th><th>Posi&ccedil;&atilde;o</th><th>Jogos</th><th>Nota</th><th>G/A</th><th>&Uacute;ltimo jogo</th></tr></thead>
+          <tbody>${recentRows}</tbody>
+        </table></div>` : ''}
+      ${rosterHtml}
+    </details>`;
+}
+
+function opponentPlayersInline(m) {
+  const ops = (m && m.opponent_players) || [];
+  if (!ops.length) return '<span style="opacity:.5">-</span>';
+  return ops.map(p => `${escapeAttr(p.name)}${p.goals ? ' <span style="opacity:.7">(' + escapeAttr(p.goals) + 'G)</span>' : ''}`).join(', ');
 }
 
 async function scoutOpponents() {
