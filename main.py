@@ -4010,7 +4010,33 @@ def _filter_matches_for_scope(matches: list, match_type: str = "todos", period: 
     return out
 
 
-def build_player_analytics(player_name, cache, match_type="todos", period="todos", match_status="todas"):
+# Inicio de cada edicao do jogo (acesso antecipado, 20h de Brasilia = 23h UTC).
+FC_EDITION_STARTS = [("fc25", 0), ("fc26", 1758236400), ("fc27", 1789686000)]
+
+
+def _match_edition_key(m: dict) -> str:
+    ts = _safe_int((m or {}).get("timestamp") or (m or {}).get("match_timestamp"))
+    if not ts:
+        return ""
+    key = FC_EDITION_STARTS[0][0]
+    for k, start in FC_EDITION_STARTS:
+        if ts >= start:
+            key = k
+    return key
+
+
+def _pos_family_py(pos) -> str:
+    pos = str(pos or "").strip().lower()
+    if pos in ("goalkeeper", "gk", "gol", "goleiro"):
+        return "GK"
+    if pos in ("defender", "def", "cb", "zagueiro", "zag", "lb", "rb", "lwb", "rwb", "lateral"):
+        return "DEF"
+    if pos in ("forward", "fwd", "atacante", "st", "cf", "lw", "rw", "lf", "rf", "ponta"):
+        return "FWD"
+    return "MID"
+
+
+def build_player_analytics(player_name, cache, match_type="todos", period="todos", match_status="todas", edition="todas", position="TODAS"):
     """Gera pacote analitico profissional do jogador a partir do cache local."""
     if not cache:
         raise HTTPException(404, "Sincronize um clube primeiro")
@@ -4021,10 +4047,17 @@ def build_player_analytics(player_name, cache, match_type="todos", period="todos
     wanted_match_type = (match_type or "todos").lower()
     wanted_period = (period or "todos").lower()
     wanted_status = (match_status or "todas").lower()
-    scoped_matches = _filter_matches_for_scope(cache.get("matches", []), wanted_match_type, wanted_period, wanted_status)
+    wanted_edition = (edition or "todas").lower()
+    wanted_position = (position or "TODAS").upper()
+    base_matches = cache.get("matches", [])
+    if wanted_edition != "todas":
+        base_matches = [m for m in base_matches if isinstance(m, dict) and _match_edition_key(m) == wanted_edition]
+    scoped_matches = _filter_matches_for_scope(base_matches, wanted_match_type, wanted_period, wanted_status)
     history = []
     for m in scoped_matches:
         for pr in (m.get("players_ratings") or []):
+            if wanted_position != "TODAS" and _pos_family_py(pr.get("pos") or pr.get("position")) != wanted_position:
+                continue
             if pr.get("name", "").lower() == pname:
                 history.append({
                     "match_id": m.get("match_id"), "opponent": m.get("opponent"), "date": (format_match_date_br(m.get("timestamp")) if m.get("timestamp") else m.get("date")),
@@ -4937,6 +4970,8 @@ async def ai_compare_players(
     match_type: str = Query("todos"),
     period: str = Query("todos"),
     match_status: str = Query("todas"),
+    edition: str = Query("todas"),
+    position: str = Query("TODAS"),
 ):
     """Compara dois jogadores no mesmo recorte e gera parecer scout com GPT."""
     if not str(player_a or "").strip() or not str(player_b or "").strip():
@@ -4944,8 +4979,14 @@ async def ai_compare_players(
     cache = load_cache()
     if not cache or not cache.get("players"):
         raise HTTPException(404, "Sincronize um clube primeiro")
-    analytics_a = build_player_analytics(player_a, cache, match_type, period, match_status)
-    analytics_b = build_player_analytics(player_b, cache, match_type, period, match_status)
+    club_id = str((cache.get("club") or {}).get("id") or "")
+    linked = []
+    for linked_id in _linked_club_ids(club_id):
+        linked.extend(load_matches_supabase(linked_id, limit=5000))
+    if linked:
+        cache = {**cache, "matches": merge_match_lists_for_storage(club_id, linked, cache.get("matches") or [])}
+    analytics_a = build_player_analytics(player_a, cache, match_type, period, match_status, edition, position)
+    analytics_b = build_player_analytics(player_b, cache, match_type, period, match_status, edition, position)
     snapshot_a = _comparison_snapshot(analytics_a)
     snapshot_b = _comparison_snapshot(analytics_b)
     analysis = _comparison_offline(snapshot_a, snapshot_b)
@@ -4954,6 +4995,8 @@ async def ai_compare_players(
         try:
             from openai import OpenAI
             client = OpenAI(api_key=OPENAI_API_KEY)
+            pos_up = str(position or "TODAS").upper()
+            recorte_pos = ("somente jogos atuando como " + pos_up) if pos_up != "TODAS" else "todas as posicoes"
             prompt = f"""Atue como scout profissional de EA FC Pro Clubs. Compare os dois jogadores usando SOMENTE os dados abaixo, que pertencem ao mesmo filtro.
 
 Jogador A: {json.dumps(snapshot_a, ensure_ascii=False, indent=2, default=str)}
@@ -4962,6 +5005,7 @@ Jogador B: {json.dumps(snapshot_b, ensure_ascii=False, indent=2, default=str)}
 Regras:
 - Nao invente estatisticas e trate null como N/D.
 - Considere diferencas de posicao e funcao; nao compare defesas de goleiro com jogador de linha.
+- Recorte de posicao: {recorte_pos}.
 - Priorize metricas por jogo, percentuais, regularidade e impacto nos resultados.
 - Explique amostra pequena quando o numero de jogos for muito diferente.
 - Escolha obrigatoriamente UM vencedor geral entre os dois, mesmo se atuarem em funcoes diferentes.
@@ -8149,6 +8193,7 @@ const FC_EDITIONS = [
 let CONFRONTOS_SEARCH = '';
 let PLAYER_PROFILES = {};
 let COMPARE_A = null;
+let COMPARE_POSITION = 'TODAS';
 let COMPARE_B = null;
 let RANK_POSITION = localStorage.getItem('scout_rank_position') || 'TODOS';
 let RANK_METRIC = localStorage.getItem('scout_rank_metric_' + RANK_POSITION) || 'rating';
@@ -10751,10 +10796,37 @@ function setRankMetric(value) {
   renderTab();
 }
 
+const COMPARE_POSITIONS = [
+  {key:'TODAS', label:'TODAS POSI&Ccedil;&Otilde;ES'},
+  {key:'GK', label:'GOLEIRO'},
+  {key:'DEF', label:'DEFESA'},
+  {key:'MID', label:'MEIO'},
+  {key:'FWD', label:'ATAQUE'},
+];
+
+// Jogadores da comparacao: so conta os jogos em que o jogador atuou na posicao escolhida.
+function comparePlayers() {
+  if (COMPARE_POSITION === 'TODAS') return scopedPlayers();
+  const matches = playerStatMatches().map(m => ({
+    ...m,
+    players_ratings: (m.players_ratings || []).filter(pr => normalizePlayerFamily(pr.pos || pr.position) === COMPARE_POSITION)
+  }));
+  return filterActivePlayers(computePlayersForMatches(matches));
+}
+
+function setComparePosition(pos) {
+  COMPARE_POSITION = pos || 'TODAS';
+  renderTab();
+}
+
 function renderComparar() {
-  const players = scopedPlayers();
+  const players = comparePlayers();
+  const posFilter = `
+    <div class="period-filter" style="margin:0 0 12px 0;">
+      ${COMPARE_POSITIONS.map(p => `<div class="period ${COMPARE_POSITION===p.key?'active':''}" onclick="setComparePosition('${p.key}')">${p.label}</div>`).join('')}
+    </div>`;
   if (!players.length) {
-    return '<div class="empty-state">Nenhum jogador encontrado</div>';
+    return posFilter + '<div class="empty-state">Nenhum jogador com jogos nessa posi&ccedil;&atilde;o neste filtro</div>';
   }
   const opts = players.map(p =>
     `<option value="${p.name}">${p.name} &middot; ${p.position} &middot; ${p.rating}</option>`
@@ -10765,7 +10837,7 @@ function renderComparar() {
   const p2 = COMPARE_B || players[1]?.name || players[0]?.name;
   const sel = (val) => opts.replace(`value="${val}"`, `value="${val}" selected`);
 
-  return `
+  return posFilter + `
     <div class="compare-grid">
       <div class="compare-pick">
         <select onchange="setCompare('A', this.value)">${sel(p1)}</select>
@@ -10801,6 +10873,8 @@ async function analyzePlayerComparison() {
       match_type: CURRENT_MATCH_TYPE,
       period: CURRENT_PERIOD,
       match_status: CURRENT_MATCH_STATUS,
+      edition: CURRENT_EDITION,
+      position: COMPARE_POSITION,
     });
     const r = await authFetch('/api/ai/compare-players?' + params.toString(), {method:'POST'});
     const data = await r.json().catch(() => ({}));
@@ -10816,7 +10890,7 @@ async function analyzePlayerComparison() {
 
 function renderCompareBars() {
   if (CURRENT_TAB !== 'comparar') return;
-  const players = scopedPlayers();
+  const players = comparePlayers();
   if (!players.some(p => p.name === COMPARE_A)) COMPARE_A = players[0]?.name || null;
   if (!players.some(p => p.name === COMPARE_B)) COMPARE_B = players[1]?.name || players[0]?.name || null;
   const a = players.find(p => p.name === COMPARE_A) || players[0];
@@ -10827,7 +10901,7 @@ function renderCompareBars() {
     return `
       <div style="text-align:center;padding:14px 0;">
         <div style="font-size:38px;font-weight:800;color:var(--green);text-shadow:0 0 18px var(--green-glow);">${p.rating}</div>
-        <div style="margin-top:4px;color:var(--text-2);text-transform:uppercase;font-size:10px;letter-spacing:1px;">${p.position} &middot; ${p.games}J no filtro</div>
+        <div style="margin-top:4px;color:var(--text-2);text-transform:uppercase;font-size:10px;letter-spacing:1px;">${COMPARE_POSITION !== 'TODAS' ? COMPARE_POSITION : p.position} &middot; ${p.games}J no filtro</div>
         <div style="font-weight:800;font-size:16px;margin-top:4px;">${p.name}</div>
       </div>
     `;
