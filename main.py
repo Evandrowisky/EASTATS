@@ -5071,63 +5071,134 @@ def _comparison_snapshot(analytics: dict) -> dict:
         "consistencia": adv.get("consistency"),
         "score_analitico": adv.get("analytic_score"),
         "tendencia": (analytics.get("trend") or {}).get("status"),
-        **_gk_snapshot(history),
+        **_position_snapshot(history),
     }
 
 
-def _gk_snapshot(history: list) -> dict:
-    """Metricas de goleiro, so com os jogos em que o jogador atuou no gol.
-    Gols sofridos: usa o campo da EA quando existe; senao, os gols sofridos pelo time na partida."""
-    gk = [h for h in (history or []) if _position_profile(h.get("position")) == "GK"]
-    total = len(history or [])
-    if not gk:
-        return {"perfil": "LINHA", "jogos_no_gol": 0}
-    n = len(gk)
-    conceded = [(_safe_int(h.get("goals_conceded")) if h.get("goals_conceded") is not None else _safe_int(h.get("team_goals_against"))) for h in gk]
-    saves = sum(_safe_int(h.get("saves")) for h in gk)
+def _family_metrics(rows: list) -> dict:
+    """Metricas de um conjunto de atuacoes (todas na mesma familia de posicao)."""
+    n = len(rows)
+    if not n:
+        return {}
+    sm = lambda k: sum(_safe_int(r.get(k)) for r in rows)
+    goals, assists, shots = sm("goals"), sm("assists"), sm("shots")
+    saves, tackles, passes, reds, moms = sm("saves"), sm("tackles_made"), sm("passes_made"), sm("red"), sum(1 for r in rows if r.get("mom"))
+    conceded = [(_safe_int(r.get("goals_conceded")) if r.get("goals_conceded") is not None else _safe_int(r.get("team_goals_against"))) for r in rows]
     gc = sum(conceded)
-    clean = sum(1 for c in conceded if c == 0)
-    wins = sum(1 for h in gk if h.get("result") == "V")
-    draws = sum(1 for h in gk if h.get("result") == "E")
-    ratings = [_safe_float(h.get("rating")) for h in gk]
-    heavy = sum(1 for c in conceded if c >= 3)
+    wins = sum(1 for r in rows if r.get("result") == "V")
+    draws = sum(1 for r in rows if r.get("result") == "E")
+    ratings = [_safe_float(r.get("rating")) for r in rows]
+    pass_pcts = [_safe_float(r.get("pass_pct")) for r in rows if _safe_float(r.get("pass_pct")) > 0]
+    tackle_pcts = [_safe_float(r.get("tackle_pct")) for r in rows if _safe_float(r.get("tackle_pct")) > 0]
     return {
-        "perfil": "GK" if n >= max(1, total / 2) else "LINHA",
-        "jogos_no_gol": n,
-        "jogos_na_linha": total - n,
-        "gk_nota_ea": round(sum(ratings) / n, 2),
-        "gk_gols_sofridos_por_jogo": round(gc / n, 2),
-        "gk_sem_sofrer_gol_pct": round(clean / n * 100, 1),
-        "gk_defesas_por_jogo": round(saves / n, 2),
-        "gk_pct_defesas": round(saves / (saves + gc) * 100, 1) if (saves + gc) else None,
-        "gk_jogos_3_ou_mais_gols_pct": round(heavy / n * 100, 1),
-        "gk_vitorias_pct": round(wins / n * 100, 1),
-        "gk_pontos_por_jogo": round((wins * 3 + draws) / n, 2),
-        "gk_regularidade_nota_7_pct": round(sum(1 for r in ratings if r >= 7) / n * 100, 1),
-        "gk_mom": sum(_safe_int(h.get("mom")) for h in gk),
+        "nota_ea": round(sum(ratings) / n, 2),
+        "gols_por_jogo": round(goals / n, 2),
+        "assistencias_por_jogo": round(assists / n, 2),
+        "participacoes_por_jogo": round((goals + assists) / n, 2),
+        "chutes_por_jogo": round(shots / n, 2),
+        "conversao_pct": round(goals / shots * 100, 1) if shots else None,
+        "passes_por_jogo": round(passes / n, 2),
+        "passes_pct": round(sum(pass_pcts) / len(pass_pcts), 1) if pass_pcts else None,
+        "desarmes_por_jogo": round(tackles / n, 2),
+        "desarmes_pct": round(sum(tackle_pcts) / len(tackle_pcts), 1) if tackle_pcts else None,
+        "defesas_por_jogo": round(saves / n, 2),
+        "gols_sofridos_por_jogo": round(gc / n, 2),
+        "sem_sofrer_gol_pct": round(sum(1 for c in conceded if c == 0) / n * 100, 1),
+        "pct_defesas": round(saves / (saves + gc) * 100, 1) if (saves + gc) else None,
+        "jogos_3_ou_mais_sofridos_pct": round(sum(1 for c in conceded if c >= 3) / n * 100, 1),
+        "vermelhos_por_jogo": round(reds / n, 2),
+        "mom_por_jogo": round(moms / n, 2),
+        "vitorias_pct": round(wins / n * 100, 1),
+        "pontos_por_jogo": round((wins * 3 + draws) / n, 2),
+        "regularidade_nota_7_pct": round(sum(1 for r in ratings if r >= 7) / n * 100, 1),
     }
 
 
-_GK_METRICS = (
-    # chave, rotulo, menor_e_melhor, peso
-    ("gk_gols_sofridos_por_jogo", "gols sofridos por jogo", True, 3),
-    ("gk_sem_sofrer_gol_pct", "jogos sem sofrer gol", False, 3),
-    ("gk_pct_defesas", "% de defesas (defesas / chutes que chegaram)", False, 2),
-    ("gk_nota_ea", "nota EA no gol", False, 2),
-    ("gk_defesas_por_jogo", "defesas por jogo", False, 1),
-    ("gk_jogos_3_ou_mais_gols_pct", "jogos levando 3+ gols", True, 1),
-    ("gk_pontos_por_jogo", "pontos por jogo no gol", False, 1),
-    ("gk_regularidade_nota_7_pct", "regularidade (nota 7+)", False, 1),
-)
+def _position_snapshot(history: list) -> dict:
+    """Descobre a posicao principal do jogador no recorte e calcula as metricas so com os jogos nela."""
+    history = history or []
+    if not history:
+        return {"perfil": None}
+    counts = {}
+    for h in history:
+        fam = _position_profile(h.get("position"))
+        counts[fam] = counts.get(fam, 0) + 1
+    fam = max(counts, key=lambda k: counts[k])
+    rows = [h for h in history if _position_profile(h.get("position")) == fam]
+    return {
+        "perfil": fam,
+        "jogos_na_posicao": len(rows),
+        "jogos_fora_da_posicao": len(history) - len(rows),
+        "jogos_por_posicao": counts,
+        "metricas_posicao": _family_metrics(rows),
+    }
 
 
-def _comparison_offline_gk(a: dict, b: dict) -> str:
+# (chave, rotulo, menor_e_melhor, peso) - o que define um bom jogador em cada posicao
+_POSITION_METRICS = {
+    "GK": (
+        ("gols_sofridos_por_jogo", "gols sofridos por jogo", True, 3),
+        ("sem_sofrer_gol_pct", "jogos sem sofrer gol %", False, 3),
+        ("pct_defesas", "% de defesas", False, 2),
+        ("nota_ea", "nota EA", False, 2),
+        ("defesas_por_jogo", "defesas por jogo", False, 1),
+        ("jogos_3_ou_mais_sofridos_pct", "jogos levando 3+ gols %", True, 1),
+        ("pontos_por_jogo", "pontos por jogo", False, 1),
+        ("regularidade_nota_7_pct", "regularidade (nota 7+) %", False, 1),
+    ),
+    "DEF": (
+        ("nota_ea", "nota EA", False, 3),
+        ("desarmes_por_jogo", "desarmes por jogo", False, 2),
+        ("desarmes_pct", "acerto de desarmes %", False, 2),
+        ("sem_sofrer_gol_pct", "jogos sem sofrer gol %", False, 2),
+        ("gols_sofridos_por_jogo", "gols sofridos pelo time por jogo", True, 2),
+        ("passes_pct", "acerto de passes %", False, 1),
+        ("vermelhos_por_jogo", "vermelhos por jogo", True, 1),
+        ("pontos_por_jogo", "pontos por jogo", False, 1),
+        ("participacoes_por_jogo", "gols + assistencias por jogo", False, 1),
+    ),
+    "MID": (
+        ("nota_ea", "nota EA", False, 3),
+        ("participacoes_por_jogo", "gols + assistencias por jogo", False, 2),
+        ("assistencias_por_jogo", "assistencias por jogo", False, 2),
+        ("passes_pct", "acerto de passes %", False, 2),
+        ("passes_por_jogo", "passes por jogo", False, 1),
+        ("desarmes_por_jogo", "desarmes por jogo", False, 1),
+        ("pontos_por_jogo", "pontos por jogo", False, 1),
+        ("regularidade_nota_7_pct", "regularidade (nota 7+) %", False, 1),
+        ("mom_por_jogo", "MOM por jogo", False, 1),
+    ),
+    "FWD": (
+        ("gols_por_jogo", "gols por jogo", False, 3),
+        ("participacoes_por_jogo", "gols + assistencias por jogo", False, 2),
+        ("conversao_pct", "conversao de chutes %", False, 2),
+        ("nota_ea", "nota EA", False, 2),
+        ("assistencias_por_jogo", "assistencias por jogo", False, 1),
+        ("chutes_por_jogo", "chutes por jogo", False, 1),
+        ("mom_por_jogo", "MOM por jogo", False, 1),
+        ("pontos_por_jogo", "pontos por jogo", False, 1),
+        ("regularidade_nota_7_pct", "regularidade (nota 7+) %", False, 1),
+    ),
+}
+
+_POSITION_NAMES = {"GK": ("goleiros", "no gol"), "DEF": ("defensores", "na defesa"), "MID": ("meio-campistas", "no meio"), "FWD": ("atacantes", "no ataque")}
+_POSITION_INTRO = {
+    "GK": "Participacoes ofensivas, passes e desarmes nao entram, porque nao medem o trabalho do goleiro. Gols sofridos tambem dependem da defesa, por isso o % de defesas pesa junto.",
+    "DEF": "O foco e defender: desarmes, acerto de desarme, jogos sem sofrer gol e gols sofridos pelo time com ele em campo. Producao ofensiva conta pouco.",
+    "MID": "O foco e construir: participacao em gols, assistencias, acerto e volume de passe, com um peso menor para desarmes.",
+    "FWD": "O foco e decidir: gols, participacoes, conversao de chutes e nota. Passes e desarmes nao entram.",
+}
+
+
+def _comparison_offline_position(a: dict, b: dict, fam: str) -> str:
+    ma, mb = a.get("metricas_posicao") or {}, b.get("metricas_posicao") or {}
+    plural, onde = _POSITION_NAMES.get(fam, ("jogadores", "na posicao"))
     pts = {"a": 0, "b": 0}
     deciding = {"a": [], "b": []}
     lines = []
-    for key, label, lower, weight in _GK_METRICS:
+    for key, label, lower, weight in _POSITION_METRICS[fam]:
         label_cap = label[:1].upper() + label[1:]
-        va, vb = a.get(key), b.get(key)
+        va, vb = ma.get(key), mb.get(key)
         if va is None or vb is None:
             lines.append(f"- {label_cap}: N/D")
             continue
@@ -5140,25 +5211,30 @@ def _comparison_offline_gk(a: dict, b: dict) -> str:
         best = a if a_better else b
         deciding[side].append(f"{label} ({va if a_better else vb} contra {vb if a_better else va})")
         lines.append(f"- {label_cap}: **{best.get('nome')}** ({a.get('nome')} {va} x {vb} {b.get('nome')})")
-    winner_side = "a" if pts["a"] >= pts["b"] else "b"
     if pts["a"] == pts["b"]:
-        winner_side = "a" if _safe_float(a.get("gk_nota_ea")) >= _safe_float(b.get("gk_nota_ea")) else "b"
+        winner_side = "a" if _safe_float(ma.get("nota_ea")) >= _safe_float(mb.get("nota_ea")) else "b"
+    else:
+        winner_side = "a" if pts["a"] > pts["b"] else "b"
     winner, runner = (a, b) if winner_side == "a" else (b, a)
     gap = abs(pts["a"] - pts["b"])
-    min_games = min(_safe_int(a.get("jogos_no_gol")), _safe_int(b.get("jogos_no_gol")))
+    min_games = min(_safe_int(a.get("jogos_na_posicao")), _safe_int(b.get("jogos_na_posicao")))
     confidence = "alta" if gap >= 6 and min_games >= 8 else "media" if gap >= 3 and min_games >= 4 else "baixa"
-    amostra = ""
-    if min_games < 5:
-        amostra = f"\n\nAtencao: amostra pequena ({a.get('jogos_no_gol')} x {b.get('jogos_no_gol')} jogos no gol)."
+    amostra = f"\n\nAtencao: amostra pequena ({a.get('jogos_na_posicao')} x {b.get('jogos_na_posicao')} jogos {onde})." if min_games < 5 else ""
+
     def bloco(p):
-        linha = f" Jogou tambem {p.get('jogos_na_linha')} jogo(s) na linha, que ficaram fora desta leitura." if _safe_int(p.get("jogos_na_linha")) else ""
-        return (f"- {p.get('jogos_no_gol')} jogos no gol.{linha}\n"
-                f"- Gols sofridos/J: **{p.get('gk_gols_sofridos_por_jogo')}**; sem sofrer gol: **{p.get('gk_sem_sofrer_gol_pct')}%**.\n"
-                f"- Defesas/J: **{p.get('gk_defesas_por_jogo')}**; % de defesas: **{p.get('gk_pct_defesas') if p.get('gk_pct_defesas') is not None else 'N/D'}{'%' if p.get('gk_pct_defesas') is not None else ''}**.\n"
-                f"- Nota EA no gol: **{p.get('gk_nota_ea')}**; vitorias no gol: **{p.get('gk_vitorias_pct')}%**; jogos levando 3+ gols: **{p.get('gk_jogos_3_ou_mais_gols_pct')}%**.")
-    reasons = ", ".join(deciding[winner_side][:3]) or "desempate pela nota EA no gol"
+        m = p.get("metricas_posicao") or {}
+        fora = _safe_int(p.get("jogos_fora_da_posicao"))
+        linha = f" Jogou tambem {fora} jogo(s) em outra posicao, que ficaram fora desta leitura." if fora else ""
+        itens = []
+        for key, label, _lower, _w in _POSITION_METRICS[fam]:
+            v = m.get(key)
+            itens.append(f"{label}: **{'N/D' if v is None else v}**")
+        return f"- {p.get('jogos_na_posicao')} jogos {onde}.{linha}\n- " + "; ".join(itens) + "."
+
+    reasons = ", ".join(deciding[winner_side][:3]) or "desempate pela nota EA"
+    melhorar = deciding[winner_side][0] if deciding[winner_side] else "esses pontos"
     return f"""## Resumo executivo
-Comparativo de goleiros: **{a.get('nome')}** x **{b.get('nome')}**, usando somente os jogos em que cada um atuou no gol. Participacoes ofensivas, passes e desarmes nao entram, porque nao medem o trabalho do goleiro.
+Comparativo de {plural}: **{a.get('nome')}** x **{b.get('nome')}**, usando somente os jogos em que cada um atuou {onde}. {_POSITION_INTRO.get(fam, '')}
 
 ## {a.get('nome')}
 {bloco(a)}
@@ -5170,16 +5246,21 @@ Comparativo de goleiros: **{a.get('nome')}** x **{b.get('nome')}**, usando somen
 {chr(10).join(lines)}
 
 ## Veredito: {winner.get('nome')}
-**{winner.get('nome')} vence a comparacao de goleiros**, com confianca **{confidence}**. Pesaram mais: {reasons}.{amostra}
+**{winner.get('nome')} vence a comparacao de {plural}**, com confianca **{confidence}**. Pesaram mais: {reasons}.{amostra}
 
 ## Conclusao
-Gols sofridos e jogos sem sofrer gol tambem dependem da defesa, entao vale olhar junto o % de defesas e a nota EA. **{runner.get('nome')}** pode reduzir a diferenca se melhorar justamente {', '.join(deciding[winner_side][:1]) or 'esses pontos'}.
+Diferenca de pontos ponderados: {max(pts.values())} x {min(pts.values())}. **{runner.get('nome')}** reduz a distancia principalmente melhorando {melhorar}.
 """
 
 
 def _comparison_offline(a: dict, b: dict) -> str:
-    if a.get("perfil") == "GK" and b.get("perfil") == "GK":
-        return _comparison_offline_gk(a, b)
+    if a.get("perfil") and a.get("perfil") == b.get("perfil") and a.get("perfil") in _POSITION_METRICS:
+        return _comparison_offline_position(a, b, a.get("perfil"))
+    nomes_pos = {"GK": "goleiro", "DEF": "defensor", "MID": "meio-campista", "FWD": "atacante"}
+    aviso_pos = ""
+    if a.get("perfil") and b.get("perfil") and a.get("perfil") != b.get("perfil"):
+        aviso_pos = (f"\n\n> Atencao: jogam em posicoes diferentes ({a.get('nome')} como {nomes_pos.get(a.get('perfil'), a.get('perfil'))}, "
+                     f"{b.get('nome')} como {nomes_pos.get(b.get('perfil'), b.get('perfil'))}). Para uma leitura justa, use o filtro de posicao do Comparar.")
     def leader(metric, lower=False):
         va, vb = a.get(metric), b.get(metric)
         if va is None or vb is None or va == vb:
@@ -5206,7 +5287,7 @@ def _comparison_offline(a: dict, b: dict) -> str:
     confidence = "alta" if gap >= 8 else "media" if gap >= 3 else "baixa"
 
     return f"""## Resumo executivo
-Comparativo de **{a.get('nome')}** ({a.get('posicao')}) e **{b.get('nome')}** ({b.get('posicao')}) no mesmo recorte de partidas. A leitura considera funcoes diferentes e evita comparar metricas sem dado.
+Comparativo de **{a.get('nome')}** ({a.get('posicao')}) e **{b.get('nome')}** ({b.get('posicao')}) no mesmo recorte de partidas. A leitura considera funcoes diferentes e evita comparar metricas sem dado.{aviso_pos}
 
 ## Vantagens de {a.get('nome')}
 - Nota EA: **{a.get('nota_ea')}**; participacoes por jogo: **{a.get('participacoes_por_jogo')}**.
@@ -5303,7 +5384,12 @@ Regras:
 - Nao invente estatisticas e trate null como N/D.
 - Considere diferencas de posicao e funcao; nao compare defesas de goleiro com jogador de linha.
 - Recorte de posicao: {recorte_pos}.
-- Se os dois tiverem perfil GK, compare como GOLEIROS: use os campos gk_* (gols sofridos/J, jogos sem sofrer gol, % de defesas, defesas/J, nota no gol, jogos levando 3+ gols) e ignore participacoes ofensivas, passes, desarmes e conversao. Lembre que gols sofridos tambem dependem da defesa.
+- Cada jogador tem "perfil" (posicao principal no recorte) e "metricas_posicao" (calculadas SO com os jogos nessa posicao). Se os perfis forem iguais, compare pelas metricas_posicao e pelos criterios da posicao:
+  - GK: gols sofridos/J, jogos sem sofrer gol, % de defesas, nota, defesas/J, jogos levando 3+ gols. Ignore participacoes, passes e desarmes.
+  - DEF: nota, desarmes/J, acerto de desarme, jogos sem sofrer gol, gols sofridos pelo time/J, passes %, vermelhos. Producao ofensiva pesa pouco.
+  - MID: nota, gols+assistencias/J, assistencias/J, passes % e volume, desarmes/J, regularidade.
+  - FWD: gols/J, gols+assistencias/J, conversao, nota, chutes/J, MOM/J. Ignore passes e desarmes.
+- Se os perfis forem diferentes, deixe claro que jogam em posicoes diferentes e compare o que e comum (nota, pontos, regularidade).
 - Priorize metricas por jogo, percentuais, regularidade e impacto nos resultados.
 - Explique amostra pequena quando o numero de jogos for muito diferente.
 - Escolha obrigatoriamente UM vencedor geral entre os dois, mesmo se atuarem em funcoes diferentes.
@@ -12181,7 +12267,12 @@ function renderAjuda() {
       '<strong>Defesas e Def/J:</strong> defesas registradas nas atua&ccedil;&otilde;es como goleiro; Def/J usa somente os jogos no gol. Para quem nunca atuou como GK, aparece N/D.',
       '<strong>Sem sofrer% (GK / DEF):</strong> percentual de jogos sem sofrer gol, usando os campos separados de clean sheet do goleiro e da defesa que a EA envia em cada partida. S&oacute; conta jogos em que a EA mandou o campo.',
       '<strong>Gols sofridos/J (GK):</strong> gols sofridos com o jogador no gol divididos pelos jogos dele como goleiro. Menor &eacute; melhor. Em partidas antigas, sem o campo da EA, usa os gols que o time sofreu no jogo (o mesmo vale para Sem sofrer%).',
-      '<strong>An&aacute;lise com IA de goleiros:</strong> quando os dois comparados s&atilde;o goleiros, a an&aacute;lise usa s&oacute; os jogos no gol e decide por gols sofridos/J, jogos sem sofrer gol, % de defesas (defesas / (defesas + gols sofridos)), nota no gol, defesas/J, jogos levando 3+ gols, pontos e regularidade.',
+      '<strong>An&aacute;lise com IA por posi&ccedil;&atilde;o:</strong> a an&aacute;lise descobre a posi&ccedil;&atilde;o principal de cada jogador no recorte e usa s&oacute; os jogos nela. Se os dois jogam na mesma posi&ccedil;&atilde;o, o veredito usa os crit&eacute;rios dela, com pesos.',
+      '<strong>Goleiro:</strong> gols sofridos/J, jogos sem sofrer gol, % de defesas (defesas / (defesas + gols sofridos)), nota, defesas/J, jogos levando 3+ gols, pontos e regularidade.',
+      '<strong>Defensor:</strong> nota, desarmes/J, acerto de desarme, jogos sem sofrer gol, gols sofridos pelo time/J, acerto de passe, vermelhos (menos &eacute; melhor), pontos e G+A/J com peso baixo.',
+      '<strong>Meio-campista:</strong> nota, G+A/J, assist&ecirc;ncias/J, acerto e volume de passe, desarmes/J, pontos, regularidade e MOM/J.',
+      '<strong>Atacante:</strong> gols/J, G+A/J, convers&atilde;o de chutes, nota, assist&ecirc;ncias/J, chutes/J, MOM/J, pontos e regularidade.',
+      '<strong>Posi&ccedil;&otilde;es diferentes:</strong> a an&aacute;lise avisa e compara s&oacute; o que &eacute; comum. Para leitura justa, use o filtro de posi&ccedil;&atilde;o do Comparar.',
       '<strong>Minutos e Min/J:</strong> tempo em campo registrado pela EA (realtimegame), em minutos.',
       '<strong>Estat&iacute;sticas /90:</strong> o n&uacute;mero dividido pelos minutos jogados e multiplicado por 90. Deixa justo comparar quem jogou partidas inteiras com quem entrou, caiu ou saiu antes. Defesas/90 usa s&oacute; os minutos no gol.',
       '<strong>Parado/AFK%:</strong> tempo em que o jogador ficou parado (realtimeidle) dividido pelo tempo em campo. Menor &eacute; melhor.',
