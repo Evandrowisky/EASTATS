@@ -1629,6 +1629,52 @@ def _club_name_for_id(club_id) -> str:
     return ""
 
 
+# Clubes que trocaram de nome/ID na virada de edicao do jogo (nome antigo -> nome atual).
+# Ex.: no FC 26 o clube era "Desagregados FC"; no FC 27 virou "Desagregados ES".
+# Para adicionar outros, use a variavel de ambiente CLUB_NAME_LINKS="antigo=atual;outro antigo=outro atual".
+DEFAULT_CLUB_NAME_LINKS = {"desagregados fc": "desagregados es"}
+
+
+def _club_name_links() -> Dict[str, str]:
+    links = {_norm_club_name(k): _norm_club_name(v) for k, v in DEFAULT_CLUB_NAME_LINKS.items()}
+    for pair in str(os.getenv("CLUB_NAME_LINKS", "") or "").split(";"):
+        if "=" in pair:
+            old, new = pair.split("=", 1)
+            if _norm_club_name(old) and _norm_club_name(new):
+                links[_norm_club_name(old)] = _norm_club_name(new)
+    return links
+
+
+def _linked_club_ids(club_id: str) -> List[str]:
+    """IDs de clubes com outro nome ligados a este (ex.: clube da edicao anterior do jogo)."""
+    club_id = str(club_id or "").strip()
+    sb = get_supabase()
+    if not sb or not club_id:
+        return []
+    try:
+        nome = _norm_club_name(_club_name_for_id(club_id))
+        if not nome:
+            return []
+        links = _club_name_links()
+        ligados = {old for old, new in links.items() if new == nome}
+        if nome in links:
+            ligados.add(links[nome])
+        ligados.discard(nome)
+        if not ligados:
+            return []
+        ids = []
+        for tabela, col in (("clubs", "name"), ("allowed_clubs", "clube")):
+            resp = sb.table(tabela).select(f"club_id,{col}").execute()
+            for r in getattr(resp, "data", None) or []:
+                cid = str(r.get("club_id") or "").strip()
+                if cid and cid != club_id and cid not in ids and _norm_club_name(r.get(col) or "") in ligados:
+                    ids.append(cid)
+        return ids
+    except Exception as e:
+        print(f"[DASHBOARD] Aviso ao buscar clubes ligados a {club_id}: {type(e).__name__}: {e}")
+        return []
+
+
 def club_id_with_admin(club_id: str) -> str:
     """Retorna o ID (o proprio ou de um clube duplicado com o mesmo nome) que tem admin ativo."""
     for cid in _sibling_club_ids(club_id):
@@ -2980,9 +3026,18 @@ def get_dashboard(current_user: dict = Depends(get_current_user)):
         club_id = user_club_id or str((cache.get("club") or {}).get("id") or "")
         try:
             supabase_matches = load_matches_supabase(club_id, limit=5000) if club_id else []
-            if supabase_matches:
+            # Partidas do clube da edicao anterior (ex.: Desagregados FC no FC 26) entram no historico
+            # para o filtro FC 26 / FC 27 funcionar. So leitura: nada e regravado no outro ID.
+            linked_matches = []
+            for linked_id in _linked_club_ids(club_id):
+                extra = load_matches_supabase(linked_id, limit=5000)
+                for m in extra:
+                    m.setdefault("source_club_id", linked_id)
+                linked_matches.extend(extra)
+                print(f"[DASHBOARD] +{len(extra)} partidas do clube ligado {linked_id}")
+            if supabase_matches or linked_matches:
                 cache_matches = cache.get("matches") or []
-                cache["matches"] = merge_match_lists_for_storage(club_id, supabase_matches, cache_matches)
+                cache["matches"] = merge_match_lists_for_storage(club_id, linked_matches, supabase_matches, cache_matches)
                 cache["matchtype_summary"] = summarize_matches_by_type(cache["matches"])
                 print(f"[DASHBOARD] Historico de partidas recarregado do Supabase: {len(cache['matches'])}")
         except Exception as e:
@@ -8084,6 +8139,13 @@ let CURRENT_TAB = 'visao';
 let CURRENT_PERIOD = 'todos';
 let CURRENT_MATCH_TYPE = 'todos';
 let CURRENT_MATCH_STATUS = 'todas';
+let CURRENT_EDITION = 'todas';
+// Inicio de cada edicao (acesso antecipado, horario de Brasilia). Partida antes do FC 26 conta como FC 25.
+const FC_EDITIONS = [
+  { key: 'fc25', label: 'FC 25', start: 0 },
+  { key: 'fc26', label: 'FC 26', start: Date.UTC(2025, 8, 18, 23, 0) / 1000 },
+  { key: 'fc27', label: 'FC 27', start: Date.UTC(2026, 8, 17, 23, 0) / 1000 },
+];
 let CONFRONTOS_SEARCH = '';
 let PLAYER_PROFILES = {};
 let COMPARE_A = null;
@@ -8403,12 +8465,34 @@ function filterByMatchStatus(matches) {
   return considered.filter(m => !isQuitMatch(m));
 }
 
+function matchEditionKey(m) {
+  const ts = Number((m && (m.timestamp || m.match_timestamp)) || 0);
+  if (!ts) return '';
+  let key = FC_EDITIONS[0].key;
+  FC_EDITIONS.forEach(ed => { if (ts >= ed.start) key = ed.key; });
+  return key;
+}
+
+function availableEditions() {
+  const present = new Set(((DATA && DATA.matches) || []).map(matchEditionKey).filter(Boolean));
+  return FC_EDITIONS.filter(ed => present.has(ed.key));
+}
+
+function setEdition(e, ev) {
+  CURRENT_EDITION = e;
+  render();
+}
+
 function applyMatchFilters(matches, opts = {}) {
   const includeType = opts.includeType !== false;
+  const includeEdition = opts.includeEdition !== false;
   const includeStatus = opts.includeStatus !== false;
   const includePeriod = opts.includePeriod !== false;
   const matchTs = (m) => Number((m && (m.timestamp || m.match_timestamp)) || 0);
   let all = [...(matches || [])].sort((a,b) => matchTs(b) - matchTs(a));
+  if (includeEdition && CURRENT_EDITION !== 'todas') {
+    all = all.filter(m => matchEditionKey(m) === CURRENT_EDITION);
+  }
   if (includeType && CURRENT_MATCH_TYPE !== 'todos') {
     all = all.filter(m => String(m.match_type || '').toLowerCase() === CURRENT_MATCH_TYPE);
   }
@@ -8734,7 +8818,7 @@ function playersFromMemberTotals() {
 }
 
 function isFullPlayerScope() {
-  return CURRENT_MATCH_TYPE === 'todos' && CURRENT_PERIOD === 'todos' && CURRENT_MATCH_STATUS === 'todas';
+  return CURRENT_MATCH_TYPE === 'todos' && CURRENT_PERIOD === 'todos' && CURRENT_MATCH_STATUS === 'todas' && CURRENT_EDITION === 'todas';
 }
 
 function normPlayerKey(value) {
@@ -9402,7 +9486,12 @@ function render() {
       <div class="tab ${CURRENT_TAB==='agenda'?'active':''}" onclick="setTab('agenda')">AGENDA</div>
     </div>
     
+    ${availableEditions().length > 1 || CURRENT_EDITION !== 'todas' ? `
     <div class="period-filter">
+      <div class="period edition ${CURRENT_EDITION==='todas'?'active':''}" onclick="setEdition('todas', event)">TODAS EDI&Ccedil;&Otilde;ES</div>
+      ${availableEditions().map(ed => `<div class="period edition ${CURRENT_EDITION===ed.key?'active':''}" onclick="setEdition('${ed.key}', event)">${ed.label}</div>`).join('')}
+    </div>` : ''}
+    <div class="period-filter"${availableEditions().length > 1 || CURRENT_EDITION !== 'todas' ? ' style="margin-top:-10px;"' : ''}>
       <div class="period ${CURRENT_PERIOD==='todos'?'active':''}" onclick="setPeriod('todos', event)">TODOS</div>
       <div class="period-dropdown">
         <button class="period period-menu-btn ${/^ult[1-7]$/.test(String(CURRENT_PERIOD))?"active":""}" type="button" onclick="togglePeriodMenu(event)">
