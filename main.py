@@ -11138,9 +11138,14 @@ function renderCompareBars() {
   const players = comparePlayers();
   if (!players.some(p => p.name === COMPARE_A)) COMPARE_A = players[0]?.name || null;
   if (!players.some(p => p.name === COMPARE_B)) COMPARE_B = players[1]?.name || players[0]?.name || null;
-  const a = players.find(p => p.name === COMPARE_A) || players[0];
-  const b = players.find(p => p.name === COMPARE_B) || players[1] || a;
-  if (!a || !b) return;
+  const a0 = players.find(p => p.name === COMPARE_A) || players[0];
+  const b0 = players.find(p => p.name === COMPARE_B) || players[1] || a0;
+  if (!a0 || !b0) return;
+  // Frequencia: jogos do jogador / partidas do clube no mesmo filtro (edicao, periodo, tipo, status)
+  const clubMatchesInScope = playerStatMatches().length;
+  const withFreq = p => ({...p, frequency_pct: clubMatchesInScope ? +((Number(p.games || 0) / clubMatchesInScope) * 100).toFixed(1) : null});
+  const a = withFreq(a0);
+  const b = withFreq(b0);
 
   function card(p) {
     return `
@@ -11179,6 +11184,7 @@ function renderCompareBars() {
     {key:'unbeaten_rate', label:'Invicto%', max:100},
     {key:'points_per_game', label:'Pontos/J', max:3},
     {key:'regularity_pct', label:'Regularid.%', max:100},
+    {key:'frequency_pct', label:'Frequ&ecirc;ncia%', max:100, optional:true},
     {key:'goals_conceded_per_game', label:'Gols sofr./J (GK)', max: Math.max(a.goals_conceded_per_game || 0, b.goals_conceded_per_game || 0, 1), gkOnly:true, lowerBetter:true, optional:true},
     {key:'clean_sheet_gk_rate', label:'Sem sofrer% (GK)', max:100, gkOnly:true, optional:true},
     {key:'clean_sheet_def_rate', label:'Sem sofrer% (DEF)', max:100, optional:true},
@@ -12070,7 +12076,7 @@ function renderAjuda() {
       '<strong>Invencibilidade:</strong> vit&oacute;rias mais empates com o jogador em campo, divididos pelas partidas dele.',
       '<strong>Pontos/J:</strong> aplica 3 pontos por vit&oacute;ria e 1 por empate, dividindo o total pelos jogos do jogador. Varia de 0 a 3.',
       '<strong>Regularidade (Nota 7+):</strong> percentual de partidas em que o jogador recebeu nota EA igual ou superior a 7.',
-      '<strong>Frequ&ecirc;ncia:</strong> partidas disputadas pelo jogador no m&ecirc;s divididas pelo total de partidas salvas do clube no mesmo m&ecirc;s.',
+      '<strong>Frequ&ecirc;ncia:</strong> partidas disputadas pelo jogador no m&ecirc;s divididas pelo total de partidas salvas do clube no mesmo m&ecirc;s. No Comparar, a Frequ&ecirc;ncia% usa as partidas do clube no filtro atual (edi&ccedil;&atilde;o, per&iacute;odo, tipo e status); com filtro de posi&ccedil;&atilde;o, conta s&oacute; os jogos dele naquela posi&ccedil;&atilde;o.',
       '<strong>N/D:</strong> dado n&atilde;o disponibilizado pela EA ou imposs&iacute;vel de calcular com seguran&ccedil;a; n&atilde;o significa zero.',
     ]),
     helpCard('Confrontos', [
