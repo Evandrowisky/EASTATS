@@ -269,12 +269,47 @@ class EAFCClient:
     def overall_stats(self, club_id: str, platform: str = "common-gen5"):
         url = f"{self.BASE_URL}/clubs/overallStats"
         params = {"clubIds": club_id, "platform": platform}
+        overall = self._get(url, params)
+        # Junta a temporada atual (divisao, pontos, titulos) no mesmo registro do clube.
+        try:
+            seasonal = self.seasonal_stats(club_id, platform)
+            if isinstance(overall, list) and overall and isinstance(overall[0], dict) and isinstance(seasonal, list) and seasonal and isinstance(seasonal[0], dict):
+                for k, v in seasonal[0].items():
+                    overall[0].setdefault(k, v)
+        except Exception as e:
+            print(f"[EA] Aviso seasonalStats: {type(e).__name__}: {e}")
+        return overall
+
+    def seasonal_stats(self, club_id: str, platform: str = "common-gen5"):
+        url = f"{self.BASE_URL}/clubs/seasonalStats"
+        params = {"clubIds": club_id, "platform": platform}
         return self._get(url, params)
-    
+
+    def members_detail(self, club_id: str, platform: str = "common-gen5"):
+        url = f"{self.BASE_URL}/members/stats"
+        params = {"clubId": club_id, "platform": platform}
+        return self._get(url, params)
+
     def members(self, club_id: str, platform: str = "common-gen5"):
         url = f"{self.BASE_URL}/members/career/stats"
         params = {"clubId": club_id, "platform": platform}
-        return self._get(url, params)
+        career = self._get(url, params)
+        # members/stats traz overall, altura, nacionalidade, estilo, win rate e percentuais.
+        try:
+            detail = self.members_detail(club_id, platform)
+            detail_members = detail.get("members") if isinstance(detail, dict) else None
+            if isinstance(detail_members, list) and detail_members:
+                if not isinstance(career, dict) or not isinstance(career.get("members"), list) or not career.get("members"):
+                    return detail
+                by_name = {str(m.get("name") or "").strip().lower(): m for m in detail_members if isinstance(m, dict)}
+                for m in career["members"]:
+                    extra = by_name.get(str(m.get("name") or "").strip().lower())
+                    if extra:
+                        for k, v in extra.items():
+                            m.setdefault(k, v)
+        except Exception as e:
+            print(f"[EA] Aviso members/stats: {type(e).__name__}: {e}")
+        return career
     
     def matches(self, club_id: str, match_type: str = "leagueMatch", platform: str = "common-gen5", max_count: int = 100):
         url = f"{self.BASE_URL}/clubs/matches"
@@ -632,6 +667,30 @@ def calc_club_stats(overall_data, club_info_data, matches_list):
             stats["win_rate"] = round((stats["wins"] / stats["matches_played"]) * 100)
             stats["goals_per_match"] = round(stats["goals_for"] / stats["matches_played"], 1)
         stats["goal_diff"] = stats["goals_for"] - stats["goals_against"]
+        # Dados da EA sobre o clube/temporada (None quando nao vierem)
+        stats["ea_club"] = {
+            "skill_rating": _opt_num(d, "skillRating"),
+            "best_division": _opt_num(d, "bestDivision"),
+            "current_division": _opt_num(d, "currentDivision"),
+            "points": _opt_num(d, "points"),
+            "ranking_points": _opt_num(d, "rankingPoints"),
+            "promotions": _opt_num(d, "promotions"),
+            "relegations": _opt_num(d, "relegations"),
+            "holds": _opt_num(d, "holds"),
+            "titles_won": _opt_num(d, "titlesWon"),
+            "league_appearances": _opt_num(d, "leagueAppearances"),
+            "seasons": _opt_num(d, "seasons"),
+            "games_played_playoff": _opt_num(d, "gamesPlayedPlayoff"),
+            "win_streak": _opt_num(d, "wstreak"),
+            "unbeaten_streak": _opt_num(d, "unbeatenstreak"),
+            "reputation_tier": _opt_num(d, "reputationtier"),
+            "season_wins": _opt_num(d, "seasonWins"),
+            "season_ties": _opt_num(d, "seasonTies"),
+            "season_losses": _opt_num(d, "seasonLosses"),
+            "prev_division": _opt_num(d, "prevDivision"),
+            "prev_points": _opt_num(d, "prevPoints"),
+            "cup_wins": _opt_num(d, "cupWins") if "cupWins" in d else None,
+        }
     
     # Calcula melhor sequência e clean sheets das partidas
     if matches_list:
@@ -1957,6 +2016,80 @@ def summarize_matches_by_type(matches):
     return resumo
 
 
+def _opt_num(d: dict, *keys, as_float: bool = False):
+    """Valor numerico do primeiro campo presente (sem diferenciar maiusculas); None se a EA nao mandou."""
+    if not isinstance(d, dict):
+        return None
+    lower = {str(k).lower(): v for k, v in d.items()}
+    for k in keys:
+        v = d.get(k, lower.get(str(k).lower()))
+        if v is None or v == "":
+            continue
+        try:
+            f = float(v)
+            return round(f, 2) if as_float else int(f)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _player_match_extras(pdata: dict) -> dict:
+    """Campos extras por jogador na partida. None = a EA nao enviou (mostrar N/D)."""
+    attrs = str(pdata.get("vproattr") or "").strip()
+    return {
+        "goals_conceded": _opt_num(pdata, "goalsconceded"),
+        "clean_sheet_gk": _opt_num(pdata, "cleansheetsgk"),
+        "clean_sheet_def": _opt_num(pdata, "cleansheetsdef"),
+        "seconds_played": _opt_num(pdata, "realtimegame"),
+        "seconds_idle": _opt_num(pdata, "realtimeidle"),
+        "ea_score": _opt_num(pdata, "SCORE", "score", as_float=True),
+        "player_won": _opt_num(pdata, "wins"),
+        "player_lost": _opt_num(pdata, "losses"),
+        "user_result": _opt_num(pdata, "userResult"),
+        "vproattr": attrs or None,
+        "vpro_hack": _opt_num(pdata, "vprohackreason"),
+    }
+
+
+_TEAM_AGG_KEYS = (
+    ("shots", "shots"), ("passes_made", "passesmade"), ("pass_attempts", "passattempts"),
+    ("tackles_made", "tacklesmade"), ("tackle_attempts", "tackleattempts"), ("saves", "saves"),
+    ("red", "redcards"), ("goals", "goals"), ("assists", "assists"),
+)
+
+
+def _team_aggregate(m: dict, club_id) -> Optional[dict]:
+    agg = ((m.get("aggregate") or {}) if isinstance(m, dict) else {}).get(str(club_id)) if club_id else None
+    if not isinstance(agg, dict):
+        return None
+    out = {}
+    for name, key in _TEAM_AGG_KEYS:
+        v = _opt_num(agg, key)
+        if v is not None:
+            out[name] = v
+    if out.get("pass_attempts"):
+        out["pass_pct"] = round(out.get("passes_made", 0) / out["pass_attempts"] * 100, 1)
+    if out.get("tackle_attempts"):
+        out["tackle_pct"] = round(out.get("tackles_made", 0) / out["tackle_attempts"] * 100, 1)
+    return out or None
+
+
+def _match_team_extras(m: dict, our: dict, opp: dict, our_club_id, opp_id) -> dict:
+    opp_details = (opp or {}).get("details") or {}
+    dnf = _opt_num(our or {}, "winnerByDnf")
+    if dnf is None:
+        dnf = _opt_num(opp or {}, "winnerByDnf")
+    return {
+        "winner_by_dnf": dnf,
+        "team_stats": _team_aggregate(m, our_club_id),
+        "opponent_team_stats": _team_aggregate(m, opp_id),
+        "opponent_region_id": opp_details.get("regionId"),
+        "opponent_team_id": opp_details.get("teamId"),
+        "opponent_crest_asset_id": ((opp_details.get("customKit") or {}).get("crestAssetId")),
+        "game_number": _opt_num(our or {}, "gameNumber"),
+    }
+
+
 def parse_matches(matches_raw, our_club_id):
     """Processa lista de partidas"""
     result = []
@@ -2021,6 +2154,7 @@ def parse_matches(matches_raw, our_club_id):
                 p_red = int(float(pdata.get("redcards", 0) or 0))
                 p_mom_flag = int(float(pdata.get("mom", 0) or 0))
                 p_pos = pdata.get("pos", "?")
+                p_extra = _player_match_extras(pdata)
 
                 pass_pct = round((p_passes_made / max(p_pass_att, 1)) * 100, 1) if p_pass_att else 0
                 tackle_pct = round((p_tackles / max(p_tackle_att, 1)) * 100, 1) if p_tackle_att else 0
@@ -2083,6 +2217,7 @@ def parse_matches(matches_raw, our_club_id):
                     "clean_sheet": p_cleansheets,
                     "red": p_red,
                     "mom": p_mom_flag,
+                    **p_extra,
                 })
                 if rating > mom_rating:
                     mom_rating = rating
@@ -2106,6 +2241,13 @@ def parse_matches(matches_raw, our_club_id):
                         "saves": int(float(opdata.get("saves", 0) or 0)),
                     })
             opponent_players.sort(key=lambda x: x["rating"], reverse=True)
+
+            # Quem saiu antes do fim (tempo em campo bem menor que o de quem jogou mais)
+            max_secs = max([p.get("seconds_played") or 0 for p in players_with_ratings] or [0])
+            for p in players_with_ratings:
+                secs = p.get("seconds_played")
+                p["left_early"] = 1 if (max_secs >= 600 and secs is not None and secs < max_secs * 0.75) else 0
+            match_extras = _match_team_extras(m, our, opp, our_club_id, opp_id)
 
             timestamp = int(m.get("timestamp", 0))
             date_str = format_match_date_br(timestamp)
@@ -2136,6 +2278,7 @@ def parse_matches(matches_raw, our_club_id):
                 "players_ratings": sorted(players_with_ratings, key=lambda x: x["sofi_rating"], reverse=True),
                 "opponent_club_id": str(opp_id) if opp_id else None,
                 "opponent_players": opponent_players,
+                **match_extras,
             })
         except Exception as e:
             print(f"[parse_matches] Erro: {e}")
@@ -2203,9 +2346,9 @@ def parse_players(members_data):
             "key_passes": key_passes,
             "shots": shots if has_shot_stats else None,
             "passes_made": passes_made if has_pass_stats else None,
-            "pass_pct": round((passes_made / max(pass_attempts, 1)) * 100, 1) if has_pass_stats and pass_attempts else None,
+            "pass_pct": round((passes_made / max(pass_attempts, 1)) * 100, 1) if has_pass_stats and pass_attempts else _opt_num(m, "passSuccessRate", as_float=True),
             "tackles_made": tackles_made if has_tackle_stats else None,
-            "tackle_pct": round((tackles_made / max(tackle_attempts, 1)) * 100, 1) if has_tackle_stats and tackle_attempts else None,
+            "tackle_pct": round((tackles_made / max(tackle_attempts, 1)) * 100, 1) if has_tackle_stats and tackle_attempts else _opt_num(m, "tackleSuccessRate", as_float=True),
             "mom": mom,
             "goals_per_game": round(goals / gp, 2),
             "assists_per_game": round(assists / gp, 2),
@@ -2214,6 +2357,22 @@ def parse_players(members_data):
             "has_shot_stats": has_shot_stats,
             "has_pass_stats": has_pass_stats,
             "has_tackle_stats": has_tackle_stats,
+            # Perfil do pro e totais de carreira vindos de members/stats (None quando a EA nao manda)
+            "pro_name": gv("proName", default=None),
+            "pro_overall": _opt_num(m, "proOverall"),
+            "pro_height": _opt_num(m, "proHeight"),
+            "pro_nationality": gv("proNationality", default=None),
+            "pro_style": gv("proStyle", default=None),
+            "pro_pos": gv("proPos", default=None),
+            "career_win_rate": _opt_num(m, "winRate", as_float=True),
+            "career_shot_success": _opt_num(m, "shotSuccessRate", as_float=True),
+            "career_pass_success": _opt_num(m, "passSuccessRate", as_float=True),
+            "career_tackle_success": _opt_num(m, "tackleSuccessRate", as_float=True),
+            "career_clean_sheets_gk": _opt_num(m, "cleanSheetsGK"),
+            "career_clean_sheets_def": _opt_num(m, "cleanSheetsDef"),
+            "career_red_cards": _opt_num(m, "redCards"),
+            "career_prev_goals": _opt_num(m, "prevGoals"),
+            "recent_goals": [g for g in (_opt_num(m, f"prevGoals{i}") for i in range(1, 11)) if g is not None] or None,
         })
     
     return sorted(players, key=lambda x: x["rating"], reverse=True)
@@ -4961,6 +5120,33 @@ Comparativo de **{a.get('nome')}** ({a.get('posicao')}) e **{b.get('nome')}** ({
 ## Conclusao
 No recorte analisado, **{winner.get('nome')}** apresenta o conjunto mais forte. **{runner_up.get('nome')}** ainda pode ser a escolha mais adequada quando a necessidade tatica exigir especificamente suas caracteristicas ou posicao.
 """
+
+
+@app.get("/api/admin/ea-raw-sample")
+def ea_raw_sample(platform: str = Query("common-gen5"), current_user: dict = Depends(require_admin)):
+    """Amostra crua da EA (1 partida, 1 membro, stats do clube) para conferir quais campos vieram."""
+    club_id = str((current_user or {}).get("club_id") or "").strip()
+    if not club_id:
+        raise HTTPException(400, "Usuario sem clube")
+    def first(x):
+        if isinstance(x, list):
+            return x[0] if x else None
+        if isinstance(x, dict) and isinstance(x.get("members"), list):
+            return x["members"][0] if x["members"] else None
+        return x
+    out = {"club_id": club_id, "platform": platform}
+    for label, fn in (
+        ("match", lambda: ea_client.matches(club_id, "friendlyMatch", platform, max_count=1) or ea_client.matches(club_id, "leagueMatch", platform, max_count=1)),
+        ("member_career", lambda: ea_client._get(f"{ea_client.BASE_URL}/members/career/stats", {"clubId": club_id, "platform": platform})),
+        ("member_stats", lambda: ea_client.members_detail(club_id, platform)),
+        ("overall", lambda: ea_client._get(f"{ea_client.BASE_URL}/clubs/overallStats", {"clubIds": club_id, "platform": platform})),
+        ("seasonal", lambda: ea_client.seasonal_stats(club_id, platform)),
+    ):
+        try:
+            out[label] = first(fn())
+        except Exception as e:
+            out[label] = {"erro": f"{type(e).__name__}: {e}"}
+    return out
 
 
 @app.post("/api/ai/compare-players")
@@ -8477,6 +8663,8 @@ const ARCHETYPE_CATALOG = [
 ];
 function isQuitMatch(m) {
   if (String((m && m.match_type) || '').toLowerCase() !== 'amistoso') return false;
+  // EA marca quando a partida foi decidida por abandono (alguem saiu antes do fim)
+  if (m && Number(m.winner_by_dnf || 0) > 0) return true;
   const players = (m && m.players_ratings) ? m.players_ratings : [];
   if (!players.length) return false;
   const rated = players
@@ -8763,6 +8951,7 @@ function computePlayersForMatches(matches) {
       p.reds += Number(pr.red || 0);
       p.saves += Number(pr.saves || 0);
       p.clean_sheet += Number(pr.clean_sheet || 0);
+      addExtraMatchStats(p, pr, fam);
     });
   });
   return Object.values(byName)
@@ -8799,9 +8988,59 @@ function computePlayersForMatches(matches) {
         unbeaten_rate: +(((Number(p.wins || 0) + Number(p.draws || 0)) / Math.max(p.games, 1)) * 100).toFixed(1),
         points_per_game: +(((Number(p.wins || 0) * 3 + Number(p.draws || 0)) / Math.max(p.games, 1))).toFixed(2),
         regularity_pct: +((Number(p.rating_7_games || 0) / Math.max(p.games, 1)) * 100).toFixed(1),
+        ...derivedExtraStats(p),
       };
     })
     .sort((a,b) => Number(b.rating || 0) - Number(a.rating || 0));
+}
+
+// ---- Estatisticas extras da EA (so contam jogos em que a EA mandou o campo) ----
+function hasStat(v) { return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)); }
+
+function addExtraMatchStats(p, pr, fam) {
+  const x = p._x || (p._x = {gc_games:0, gc:0, csgk_games:0, csgk:0, csdef_games:0, csdef:0,
+    min_games:0, secs:0, idle:0, g90:0, a90:0, sh90:0, pm90:0, tk90:0, int90:0, sv90:0, sv90_secs:0,
+    score_games:0, score:0, early_games:0, early:0, attrs:null});
+  if (fam === 'GK' && hasStat(pr.goals_conceded)) { x.gc_games += 1; x.gc += Number(pr.goals_conceded); }
+  if (fam === 'GK' && hasStat(pr.clean_sheet_gk)) { x.csgk_games += 1; x.csgk += Number(pr.clean_sheet_gk) > 0 ? 1 : 0; }
+  if (fam === 'DEF' && hasStat(pr.clean_sheet_def)) { x.csdef_games += 1; x.csdef += Number(pr.clean_sheet_def) > 0 ? 1 : 0; }
+  if (hasStat(pr.seconds_played) && Number(pr.seconds_played) > 0) {
+    const secs = Number(pr.seconds_played);
+    x.min_games += 1; x.secs += secs; x.idle += hasStat(pr.seconds_idle) ? Number(pr.seconds_idle) : 0;
+    x.g90 += Number(pr.goals || 0); x.a90 += Number(pr.assists || 0); x.sh90 += Number(pr.shots || 0);
+    x.pm90 += Number(pr.passes_made || 0); x.tk90 += Number(pr.tackles_made || 0); x.int90 += Number(pr.interceptions || 0);
+    if (fam === 'GK') { x.sv90 += Number(pr.saves || 0); x.sv90_secs += secs; }
+  }
+  if (hasStat(pr.ea_score)) { x.score_games += 1; x.score += Number(pr.ea_score); }
+  if (hasStat(pr.left_early) && hasStat(pr.seconds_played)) { x.early_games += 1; x.early += Number(pr.left_early) > 0 ? 1 : 0; }
+  if (pr.vproattr && !x.attrs) x.attrs = pr.vproattr;
+}
+
+function derivedExtraStats(p) {
+  const x = p._x || {};
+  const per90 = (v, secs) => secs > 0 ? +((v / secs) * 5400).toFixed(2) : null;
+  const pct = (a, b) => b > 0 ? +((a / b) * 100).toFixed(1) : null;
+  return {
+    goals_conceded: x.gc_games ? x.gc : null,
+    goals_conceded_per_game: x.gc_games ? +(x.gc / x.gc_games).toFixed(2) : null,
+    clean_sheet_gk_rate: pct(x.csgk, x.csgk_games),
+    clean_sheet_def_rate: pct(x.csdef, x.csdef_games),
+    minutes_played: x.min_games ? Math.round(x.secs / 60) : null,
+    minutes_per_game: x.min_games ? +((x.secs / 60) / x.min_games).toFixed(1) : null,
+    idle_pct: x.min_games ? pct(x.idle, x.secs) : null,
+    goals_per90: per90(x.g90, x.secs),
+    assists_per90: per90(x.a90, x.secs),
+    goal_involvements_per90: per90(x.g90 + x.a90, x.secs),
+    shots_per90: per90(x.sh90, x.secs),
+    passes_per90: per90(x.pm90, x.secs),
+    tackles_per90: per90(x.tk90, x.secs),
+    interceptions_per90: per90(x.int90, x.secs),
+    saves_per90: per90(x.sv90, x.sv90_secs),
+    ea_score_per_game: x.score_games ? +(x.score / x.score_games).toFixed(1) : null,
+    left_early_games: x.early_games ? x.early : null,
+    left_early_pct: pct(x.early, x.early_games),
+    last_vproattr: x.attrs || null,
+  };
 }
 
 function playersFromMemberTotals() {
@@ -10022,6 +10261,8 @@ function renderVisao() {
         <div class="stat-label">Melhor Sequência de Vitórias</div>
       </div>
     </div>
+    ${renderEaClubSeason()}
+    ${renderTeamVolume(matches)}
   `;
 
   html += `
@@ -10645,6 +10886,7 @@ function renderRankings() {
     if (key === 'points_per_game') return Number(p.points_per_game || 0);
     if (key === 'regularity_pct') return Number(p.regularity_pct || 0);
     if (key === 'mom') return Number(p.mom || 0);
+    if (['goals_per90','goal_involvements_per90','shots_per90','tackles_per90','saves_per90','clean_sheet_gk_rate','minutes_per_game','ea_score_per_game','pro_overall'].includes(key)) return Number(p[key] || 0);
     return 0;
   };
 
@@ -10689,13 +10931,16 @@ function renderRankings() {
     ['goal_involvements_per_game','Participações/J'],
     ['tackles_per_game','Desarmes/J'], ['shot_conversion_pct','Conversão'],
     ['saves_per_game','Defesas/J'], ['pass_pct','Passes certos'], ['mom_per_game','MOM/J'],
-    ['win_rate','Vitórias%'], ['unbeaten_rate','Invencibilidade%'], ['points_per_game','Pontos/J'], ['regularity_pct','Regularidade%']
+    ['win_rate','Vitórias%'], ['unbeaten_rate','Invencibilidade%'], ['points_per_game','Pontos/J'], ['regularity_pct','Regularidade%'],
+    ['goals_per90','Gols/90'], ['goal_involvements_per90','G+A/90'], ['shots_per90','Chutes/90'], ['tackles_per90','Desarmes/90'],
+    ['saves_per90','Defesas/90 (GK)'], ['clean_sheet_gk_rate','Sem sofrer% (GK)'], ['minutes_per_game','Minutos/J'],
+    ['ea_score_per_game','Score EA/J'], ['pro_overall','Overall do pro']
   ];
   const positionOptions = [['TODOS','Todas'],['GK','Goleiros'],['DEF','Defensores'],['MID','Meias'],['FWD','Atacantes']];
   const positionPlayers = players.filter(p => RANK_POSITION === 'TODOS' || normalizePlayerFamily(p.position_family || p.position) === RANK_POSITION);
   const selectedMetric = metricOptions.find(x => x[0] === RANK_METRIC) || metricOptions[0];
   const positionRanking = () => {
-    const suffix = ['shot_conversion_pct','pass_pct','win_rate','unbeaten_rate','regularity_pct'].includes(selectedMetric[0]) ? '%' : '';
+    const suffix = ['shot_conversion_pct','pass_pct','win_rate','unbeaten_rate','regularity_pct','clean_sheet_gk_rate'].includes(selectedMetric[0]) ? '%' : '';
     const rows = positionPlayers.slice().sort((a,b) => rankValue(b, selectedMetric[0]) - rankValue(a, selectedMetric[0])).slice(0, 10);
     return `<div class="ranking-card" style="grid-column:1/-1;">
       <div class="ranking-title"><span class="ranking-title-icon">&#9881;</span>Ranking configurável por posição</div>
@@ -10903,6 +11148,7 @@ function renderCompareBars() {
         <div style="font-size:38px;font-weight:800;color:var(--green);text-shadow:0 0 18px var(--green-glow);">${p.rating}</div>
         <div style="margin-top:4px;color:var(--text-2);text-transform:uppercase;font-size:10px;letter-spacing:1px;">${COMPARE_POSITION !== 'TODAS' ? COMPARE_POSITION : p.position} &middot; ${p.games}J no filtro</div>
         <div style="font-weight:800;font-size:16px;margin-top:4px;">${p.name}</div>
+        ${proProfileLine(p)}
       </div>
     `;
   }
@@ -10933,14 +11179,29 @@ function renderCompareBars() {
     {key:'unbeaten_rate', label:'Invicto%', max:100},
     {key:'points_per_game', label:'Pontos/J', max:3},
     {key:'regularity_pct', label:'Regularid.%', max:100},
+    {key:'goals_conceded_per_game', label:'Gols sofr./J (GK)', max: Math.max(a.goals_conceded_per_game || 0, b.goals_conceded_per_game || 0, 1), gkOnly:true, lowerBetter:true, optional:true},
+    {key:'clean_sheet_gk_rate', label:'Sem sofrer% (GK)', max:100, gkOnly:true, optional:true},
+    {key:'clean_sheet_def_rate', label:'Sem sofrer% (DEF)', max:100, optional:true},
+    {key:'saves_per90', label:'Def/90 (GK)', max: Math.max(a.saves_per90 || 0, b.saves_per90 || 0, 1), gkOnly:true, optional:true},
+    {key:'minutes_per_game', label:'Min/J', max:90, optional:true},
+    {key:'goal_involvements_per90', label:'G+A/90', max: Math.max(a.goal_involvements_per90 || 0, b.goal_involvements_per90 || 0, 0.5), optional:true},
+    {key:'shots_per90', label:'Chutes/90', max: Math.max(a.shots_per90 || 0, b.shots_per90 || 0, 1), optional:true},
+    {key:'passes_per90', label:'Passes/90', max: Math.max(a.passes_per90 || 0, b.passes_per90 || 0, 1), optional:true},
+    {key:'tackles_per90', label:'Desarmes/90', max: Math.max(a.tackles_per90 || 0, b.tackles_per90 || 0, 1), optional:true},
+    {key:'ea_score_per_game', label:'Score EA/J', max: Math.max(a.ea_score_per_game || 0, b.ea_score_per_game || 0, 1), optional:true},
+    {key:'idle_pct', label:'Parado/AFK%', max: Math.max(a.idle_pct || 0, b.idle_pct || 0, 1), lowerBetter:true, optional:true},
+    {key:'left_early_pct', label:'Saiu antes%', max: Math.max(a.left_early_pct || 0, b.left_early_pct || 0, 1), lowerBetter:true, optional:true},
+    {key:'pro_overall', label:'Overall pro', max:99, optional:true},
+    {key:'career_win_rate', label:'Vitórias% carreira', max:100, optional:true},
   ];
   let html = '<div class="compare-bars"><div style="font-weight:700;margin-bottom:8px;">Comparativo direto</div>';
   fields.forEach(f => {
     const rawA = a[f.key], rawB = b[f.key];
     const aGkApps = Number(a.position_counts?.GK || 0);
     const bGkApps = Number(b.position_counts?.GK || 0);
-    const applicableA = !f.gkOnly || aGkApps > 0;
-    const applicableB = !f.gkOnly || bGkApps > 0;
+    const applicableA = (!f.gkOnly || aGkApps > 0) && (!f.optional || hasStat(rawA));
+    const applicableB = (!f.gkOnly || bGkApps > 0) && (!f.optional || hasStat(rawB));
+    if (f.optional && !applicableA && !applicableB) return;
     const va = rawA === null || rawA === undefined ? 0 : Number(rawA || 0);
     const vb = rawB === null || rawB === undefined ? 0 : Number(rawB || 0);
     const pa = applicableA ? Math.min(100, (va / f.max) * 100) : 0;
@@ -12467,6 +12728,73 @@ function compactPositionSigla(pos) {
   return p.slice(0, 3).toUpperCase();
 }
 
+function proProfileLine(p) {
+  const bits = [];
+  if (hasStat(p.pro_overall)) bits.push(`OVR ${p.pro_overall}`);
+  if (hasStat(p.pro_height)) bits.push(`${p.pro_height} cm`);
+  if (p.pro_nationality && !/^\d+$/.test(String(p.pro_nationality))) bits.push(escapeAttr(p.pro_nationality));
+  if (p.pro_style && !/^\d+$/.test(String(p.pro_style))) bits.push(escapeAttr(p.pro_style));
+  if (hasStat(p.minutes_per_game)) bits.push(`${p.minutes_per_game} min/J`);
+  if (!bits.length) return '';
+  return `<div style="color:var(--text-2);font-size:11px;margin-top:4px;">${bits.join(' &middot; ')}</div>`;
+}
+
+function renderEaClubSeason() {
+  const e = (DATA && DATA.stats && DATA.stats.ea_club) || null;
+  if (!e) return '';
+  const items = [
+    ['Skill Rating', e.skill_rating], ['Divis&atilde;o atual', e.current_division], ['Melhor divis&atilde;o', e.best_division],
+    ['Pontos na temporada', e.points], ['Pontos ranking', e.ranking_points], ['Temporadas', e.seasons],
+    ['Promo&ccedil;&otilde;es', e.promotions], ['Rebaixamentos', e.relegations], ['Perman&ecirc;ncias', e.holds],
+    ['T&iacute;tulos', e.titles_won], ['Jogos de playoff', e.games_played_playoff], ['Seq. vit&oacute;rias (EA)', e.win_streak],
+    ['Seq. invicta (EA)', e.unbeaten_streak], ['V/E/D temporada', [e.season_wins, e.season_ties, e.season_losses].every(hasStat) ? `${e.season_wins}/${e.season_ties}/${e.season_losses}` : null],
+  ].filter(([, v]) => v !== null && v !== undefined && v !== '');
+  if (!items.length) return '';
+  return `<div class="section-title">&#127942; Clube na EA (temporada)</div>
+    <div class="stats-grid">${items.map(([l, v]) => miniGeneralCard(l, v)).join('')}</div>`;
+}
+
+function renderTeamVolume(matches) {
+  const withStats = (matches || []).filter(m => m.team_stats && m.opponent_team_stats);
+  if (!withStats.length) return '';
+  const avg = (side, key) => {
+    const vals = withStats.map(m => m[side] && m[side][key]).filter(hasStat).map(Number);
+    return vals.length ? +(vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1) : null;
+  };
+  const rows = [['Chutes/J','shots'], ['Passes/J','passes_made'], ['Pass%','pass_pct'], ['Desarmes/J','tackles_made'], ['Des%','tackle_pct'], ['Defesas/J','saves']];
+  return `<div class="section-title">&#9878;&#65039; N&oacute;s x advers&aacute;rios (m&eacute;dia de ${withStats.length} jogos com dados da EA)</div>
+    <div class="stats-grid">${rows.map(([l, k]) => {
+      const a = avg('team_stats', k), b = avg('opponent_team_stats', k);
+      if (a === null && b === null) return '';
+      return miniGeneralCard(l, `${a ?? 'N/D'} x ${b ?? 'N/D'}`, (a ?? 0) >= (b ?? 0) ? 'green' : 'red');
+    }).join('')}</div>`;
+}
+
+function matchExtraStatsHtml(m) {
+  const t = m.team_stats, o = m.opponent_team_stats;
+  const players = (m.players_ratings || []).filter(p => hasStat(p.seconds_played) || hasStat(p.goals_conceded) || hasStat(p.ea_score));
+  if (!t && !o && !players.length && !Number(m.winner_by_dnf || 0)) return '';
+  const rows = [['Chutes','shots'], ['Passes','passes_made'], ['Pass%','pass_pct'], ['Desarmes','tackles_made'], ['Des%','tackle_pct'], ['Defesas','saves'], ['Vermelhos','red']];
+  let html = '<div style="margin-top:16px;">';
+  if (Number(m.winner_by_dnf || 0)) html += '<p style="color:var(--yellow);"><strong>Partida decidida por abandono (DNF) segundo a EA.</strong></p>';
+  if (t || o) {
+    html += `<h3>Time x advers&aacute;rio</h3><table class="history-table"><thead><tr><th></th><th>N&oacute;s</th><th>${escapeAttr(m.opponent || 'Advers&aacute;rio')}</th></tr></thead><tbody>
+      ${rows.map(([l, k]) => `<tr><td>${l}</td><td>${t && hasStat(t[k]) ? t[k] : 'N/D'}</td><td>${o && hasStat(o[k]) ? o[k] : 'N/D'}</td></tr>`).join('')}
+    </tbody></table>`;
+  }
+  if (players.length) {
+    html += `<h3 style="margin-top:12px;">Dados extras por jogador</h3><table class="history-table"><thead><tr><th>Jogador</th><th>Min</th><th>Parado</th><th>Gols sofr.</th><th>Score EA</th><th>Saiu antes</th></tr></thead><tbody>
+      ${players.map(p => `<tr><td>${escapeAttr(p.name)}</td>
+        <td>${hasStat(p.seconds_played) ? Math.round(p.seconds_played / 60) : 'N/D'}</td>
+        <td>${hasStat(p.seconds_idle) ? Math.round(p.seconds_idle / 60) + ' min' : 'N/D'}</td>
+        <td>${hasStat(p.goals_conceded) && normalizePlayerFamily(p.pos) === 'GK' ? p.goals_conceded : '-'}</td>
+        <td>${hasStat(p.ea_score) ? p.ea_score : 'N/D'}</td>
+        <td>${Number(p.left_early || 0) ? 'Sim' : ''}</td></tr>`).join('')}
+    </tbody></table>`;
+  }
+  return html + '</div>';
+}
+
 function compactMatchSummaryHtml(m, opts = {}) {
   const club = (DATA && DATA.club && DATA.club.name) || 'Nosso clube';
   const opponent = m.opponent || 'Adversario';
@@ -12841,7 +13169,7 @@ async function deleteAgenda(id) {
 function showMatchDetails(matchId) {
   const m = DATA.matches.find(x => String(x.match_id) === String(matchId));
   if (!m) return;
-  document.getElementById('modalContent').innerHTML = compactMatchSummaryHtml(m);
+  document.getElementById('modalContent').innerHTML = compactMatchSummaryHtml(m) + matchExtraStatsHtml(m);
   document.getElementById('modal').classList.add('active');
   return;
   const players = [...(m.players_ratings || [])].sort((a,b) => Number(b.sofi_rating || b.rating || 0) - Number(a.sofi_rating || a.rating || 0));
